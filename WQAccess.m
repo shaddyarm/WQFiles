@@ -4172,7 +4172,7 @@ BOOL wq_transfer_item(NSString *sourcePath, NSString *destinationPath, BOOL movi
         if (cancellation.isCancelled || !wq_delete_tree_expecting(dst, wq_identity_for_stat(&target),
                 ^BOOL { return cancellation.isCancelled; }, ^(NSUInteger __unused deleted) {
                     progress(report.processed, report.copied, report.skipped, dst);
-                }, &error) ||
+                }, NULL, NULL, &error) ||
             !wq_rename_expecting(stage, dst.lastPathComponent, wq_item_identity(stage), &error)) {
             [report recordFailure:dst error:[NSString stringWithFormat:@"%@\n%@", error ?: WQLocalized(@"Cancelled"), stage]];
             report.cancelled = cancellation.isCancelled;
