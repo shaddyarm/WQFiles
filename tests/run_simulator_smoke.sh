@@ -56,13 +56,15 @@ for PHASE in seed restore; do
     fi
     cp "$STATUS" "$OUT/simulator-$PHASE.json"
     cat "$STATUS"
+    xcrun simctl io "$DEVICE" screenshot "$OUT/simulator-$PHASE.png" || true
     python3 - "$STATUS" <<'PY'
 import json, sys
 result = json.load(open(sys.argv[1]))
+for warning in result.get('warnings', []):
+    print(f'::warning::{warning}')
 if result['status'] != 'PASS':
     raise SystemExit(result['detail'])
 PY
-    xcrun simctl io "$DEVICE" screenshot "$OUT/simulator-$PHASE.png"
     xcrun simctl terminate "$DEVICE" "$BUNDLE"
 done
 echo 'PASS: fixture browser checks, including application relaunch.' | tee "$OUT/simulator-status.txt"

@@ -2,11 +2,6 @@ name: Build WQFiles IPA
 
 on:
   workflow_dispatch:
-    inputs:
-      simulator_smoke:
-        description: Run local-fixture browser smoke checks on iOS Simulator
-        type: boolean
-        default: true
 
 permissions:
   contents: read
@@ -57,12 +52,6 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
-
-      - name: Run Simulator browser checks on disposable fixtures
-        if: ${{ inputs.simulator_smoke }}
-        run: |
-          set -o pipefail
-          bash tests/run_simulator_smoke.sh 2>&1 | tee .work/ci/simulator.log
 
       - name: Upload diagnostics (including failures)
         if: ${{ always() }}

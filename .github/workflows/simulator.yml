@@ -1,0 +1,44 @@
+name: Browser Simulator checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wqfiles-simulator-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  simulator:
+    runs-on: macos-26-intel
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Run browser checks on disposable Simulator fixtures
+        run: |
+          mkdir -p .work/ci
+          set -o pipefail
+          bash tests/run_simulator_smoke.sh 2>&1 | tee .work/ci/simulator.log
+
+      - name: Upload Simulator diagnostics (including failures)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: WQFiles-simulator-diagnostics
+          path: |
+            .work/ci/*.log
+            .work/ci/*.json
+            .work/ci/*.png
+            .work/ci/*status.txt
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14
