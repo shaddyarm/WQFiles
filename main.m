@@ -1,6 +1,7 @@
 //
 //  main.m
 //  WQ Files
+//  Modified 2026-11-26: browser tabs and shared recursive transfers.
 //
 //  Proof-of-concept file browser for iOS 27 that reaches other containers
 //  through the worse_query sandbox escape by Taj C (forcequit),
@@ -20,6 +21,7 @@
 #import "WQScanJournal.h"
 #import "WQSharing.h"
 #import "WQDir.h"
+#import "WQTabState.h"
 #import "WQApps.h"
 #import "WQCache.h"
 #import "WQCacheSafety.h"
@@ -43,6 +45,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import <sys/mount.h>
+#import <TargetConditionals.h>
 
 static BOOL wq_looks_like_uuid(NSString *name)
 {
@@ -1855,6 +1858,24 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
     WQScanCancellation *_sizeCancellation;   // Show Folder Sizes
     WQVisibleFolders *_visibleFolders;
     BOOL _reloadKeepsSizes;                  // opening or returning: cached sizes stay
+    NSNumber *_tabScrollOffset;
+}
+
+- (NSString *)wq_path { return _path; }
+- (NSString *)wq_folderTitle { return _baseTitle; }
+- (NSNumber *)wq_scrollOffset { return self.isViewLoaded ? @(self.tableView.contentOffset.y) : _tabScrollOffset ?: @0; }
+- (void)wq_restoreScrollOffset:(NSNumber *)offset { _tabScrollOffset = offset; }
+- (void)filesChanged { _scanNeedsRefresh = YES; }
+
+- (void)restoreTabScroll
+{
+    if (!_tabScrollOffset || !_all) return;
+    [self.tableView layoutIfNeeded];
+    CGFloat minimum = -self.tableView.adjustedContentInset.top;
+    CGFloat maximum = MAX(minimum, self.tableView.contentSize.height - self.tableView.bounds.size.height + self.tableView.adjustedContentInset.bottom);
+    CGFloat y = MIN(maximum, MAX(minimum, _tabScrollOffset.doubleValue));
+    self.tableView.contentOffset = CGPointMake(0, y);
+    _tabScrollOffset = nil;
 }
 
 - (instancetype)initWithPath:(NSString *)path title:(NSString *)title
@@ -1888,6 +1909,7 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
 {
     [super viewDidLoad];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(storeIconsChanged:) name:WQStoreIconsChangedNotification object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(filesChanged) name:@"WQFilesChanged" object:nil];
     if (wq_prism_enabled()) {
         wq_prism_install_background(self);
         self.tableView.backgroundColor = [UIColor clearColor];
@@ -2011,6 +2033,7 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
 - (void)viewDidAppear:(BOOL)animated
 {
     [super viewDidAppear:animated];
+    [self restoreTabScroll];
     // Folder sizes stopped while another screen was in front: carry on
     // (sizes already measured come from the cache).
     if (!_scanInFlight && _all && (!_sizeCancellation || _sizeCancellation.isCancelled))
@@ -2041,6 +2064,7 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
 - (void)viewWillDisappear:(BOOL)animated
 {
     [super viewWillDisappear:animated];
+    _tabScrollOffset = [self wq_scrollOffset];
     if (_selectingBackups) [self exitBackupSelection];
     if (_selectingFiles) [self exitFileSelection];
     // Keep the scan, its progress and refresh state until it finishes. Leaving
@@ -2427,6 +2451,8 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
         BOOL any = _selectedFiles.count > 0;
         UIBarButtonItem *move = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Move") style:UIBarButtonItemStylePlain
                                                                 target:self action:@selector(moveSelectedFiles)];
+        UIBarButtonItem *copy = [[UIBarButtonItem alloc] initWithTitle:WQLocalized(@"Copy") style:UIBarButtonItemStylePlain
+                                                            target:self action:@selector(copySelectedFiles)];
         UIBarButtonItem *zip = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Compress") style:UIBarButtonItemStylePlain
                                                                target:self action:@selector(compressSelectedFiles)];
         UIBarButtonItem *del = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Delete") style:UIBarButtonItemStylePlain
@@ -2434,9 +2460,9 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
         del.tintColor = UIColor.systemRedColor;
         UIBarButtonItem *rename = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Rename") style:UIBarButtonItemStylePlain
                                                                   target:self action:@selector(renameSelectedFile)];
-        move.enabled = zip.enabled = del.enabled = any;
+        copy.enabled = move.enabled = zip.enabled = del.enabled = any;
         rename.enabled = _selectedFiles.count == 1;   // issue #41
-        self.toolbarItems = wq_deleting_allowed() ? @[move, flex, rename, flex, zip, flex, del] : @[move, flex, rename, flex, zip];
+        self.toolbarItems = wq_deleting_allowed() ? @[copy, flex, move, flex, rename, flex, zip, flex, del] : @[copy, flex, move, flex, rename, flex, zip];
     } else if (gWQMovePaths.count) {
         UIBarButtonItem *cancel = [[UIBarButtonItem alloc] initWithTitle:WQLocalizedNullable(@"Cancel") style:UIBarButtonItemStylePlain
                                                                   target:self action:@selector(cancelMove)];
@@ -2536,6 +2562,15 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
     [self startMove:paths identities:identities];
 }
 
+- (void)copySelectedFiles
+{
+    NSArray<NSString *> *paths = [self selectedFilePaths];
+    if (!paths.count) return;
+    NSArray *identities = [self identitiesForPaths:paths];
+    [self exitFileSelection];
+    wq_set_move_paths(paths, identities, YES);
+}
+
 - (void)startMove:(NSArray<NSString *> *)paths identities:(NSArray *)identities
 {
     wq_set_move_paths(paths, identities, NO);
@@ -2553,24 +2588,7 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
 - (void)copyHere
 {
     if (!gWQCopyPending || ![self canMoveHere]) return;
-    NSString *source = gWQMovePaths.firstObject;
-    NSDictionary *identity = wq_identity_at(gWQMoveIdentities, 0);
-    NSString *folder = _path;
-    wq_set_move_paths(nil, nil, NO);
-    [self runBusy:WQLocalized(@"Copy") failure:WQLocalized(@"Copying failed.")
-             work:^BOOL(NSString **error, NSString **__unused note) {
-        struct stat st;
-        if (!identity || !wq_stat(source, &st) || ![identity isEqualToDictionary:wq_identity_for_stat(&st)]) {
-            *error = WQLocalized(@"The item was moved, replaced or changed after it was selected. It was left as it is.");
-            return NO;
-        }
-        // A same-named item there is kept; the copy gets "Name 2".
-        NSString *name = wq_free_name_in(folder, source.lastPathComponent, [NSMutableSet new]);
-        if (!name) { *error = WQLocalized(@"No free name in this folder"); return NO; }
-        NSString *destination = [folder stringByAppendingPathComponent:name];
-        return S_ISDIR(st.st_mode) ? wq_copy_tree_new(source, destination, nil, error)
-                                  : wq_create_file_from(destination, source, error);
-    }];
+    [self runTransfers:gWQMovePaths identities:gWQMoveIdentities importedURLs:nil moving:NO];
 }
 
 - (void)cancelMove
@@ -2580,28 +2598,8 @@ static void wq_open_custom_inspector(UIViewController *host, NSString *path, UIV
 
 - (void)moveHere
 {
-    NSArray<NSString *> *paths = gWQMovePaths;
-    NSArray *identities = gWQMoveIdentities;
     if (![self canMoveHere]) return;
-    NSString *dest = _path;
-    wq_set_move_paths(nil, nil, NO);
-    [self runIO:^BOOL(NSString **error) {
-        NSUInteger failed = 0;
-        NSString *first = nil;
-        for (NSUInteger i = 0; i < paths.count; i++) {
-            NSString *path = paths[i];
-            NSString *e = nil;
-            if (!wq_move_expecting(path, dest, wq_identity_at(identities, i), &e)) {
-                failed++;
-                if (!first) first = [NSString stringWithFormat:@"%@: %@", path.lastPathComponent, e ?: @"failed"];
-            }
-        }
-        if (failed && error) {
-            *error = paths.count == 1 ? first
-                : WQLocalizedFormat(@"Items not moved: %lu of %lu.\n\n%@", (unsigned long)failed, (unsigned long)paths.count, first);
-        }
-        return failed == 0;
-    } failure:WQLocalizedNullable(@"Cannot move")];
+    [self runTransfers:gWQMovePaths identities:gWQMoveIdentities importedURLs:nil moving:YES];
 }
 
 // Which SQLite set a selected file belongs to: its folder and base name.
@@ -3056,6 +3054,7 @@ static NSString *wq_sqlite_set_key(NSString *path)
             [self updateHeader];
             [self updateEmptyState];
             [self.tableView reloadData];
+            [self restoreTabScroll];
             // After _error is current and the rows are on screen: an error
             // just cleared no longer stops it, and visible rows go first.
             [self measureFolderSizesOf:items generation:generation];
@@ -3430,6 +3429,13 @@ static NSString *wq_sqlite_set_key(NSString *path)
         if (!current || !strongSelf) return nil;
         NSMutableArray *actions = [NSMutableArray new];
         if (current.isDir) {
+            [actions addObject:[UIAction actionWithTitle:WQLocalized(@"Open in New Tab") image:[UIImage systemImageNamed:@"plus.square.on.square"]
+                                              identifier:nil handler:^(UIAction *__unused a) {
+                WQItem *latest = currentItem();
+                if (latest && [weakSelf.navigationController conformsToProtocol:@protocol(WQBrowserTabs)])
+                    [(id<WQBrowserTabs>)weakSelf.navigationController wq_openNewTabAtPath:latest.path
+                        title:latest.label ?: latest.name readOnly:weakSelf.readOnly];
+            }]];
             [actions addObject:[UIAction actionWithTitle:WQLocalizedNullable(@"Share as ZIP (AirDrop…)") image:[UIImage systemImageNamed:@"square.and.arrow.up"]
                                               identifier:nil handler:^(UIAction *__unused a) {
                 WQItem *latest = currentItem();
@@ -3832,6 +3838,132 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
 }
 
 // Shows a progress alert while work runs on the IO queue, then reports.
+- (void)askTransferConflict:(NSString *)path directory:(BOOL)directory applyAll:(BOOL)applyAll
+                completion:(void (^)(WQTransferChoice, BOOL))completion
+{
+    UIAlertController *alert = wq_alert_controller(WQVerbatim(path.lastPathComponent),
+        directory ? @"A folder with this name already exists. Merge keeps destination-only files."
+                  : @"A file with this name already exists. Replaced files are backed up first.", UIAlertControllerStyleAlert);
+    [alert addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused a) { completion(WQTransferCancel, NO); })];
+    [alert addAction:wq_alert_action(directory ? @"Merge & Replace" : @"Replace", UIAlertActionStyleDefault,
+        ^(UIAlertAction *__unused a) { completion(WQTransferMergeReplace, applyAll); })];
+    [alert addAction:wq_alert_action(directory ? @"Merge & Skip" : @"Skip", UIAlertActionStyleDefault,
+        ^(UIAlertAction *__unused a) { completion(WQTransferMergeSkip, applyAll); })];
+    if (directory && wq_deleting_allowed()) {
+        [alert addAction:wq_alert_action(@"Replace Folder", UIAlertActionStyleDestructive, ^(UIAlertAction *__unused a) {
+            UIAlertController *warning = wq_alert_controller(@"Replace Folder?",
+                @"This removes the entire destination folder, including files absent from the source. Existing files are backed up first. A failed operation may require restoring them from Backups.", UIAlertControllerStyleAlert);
+            [warning addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused b) { completion(WQTransferCancel, NO); })];
+            [warning addAction:wq_alert_action(@"Replace Folder", UIAlertActionStyleDestructive,
+                ^(UIAlertAction *__unused b) { completion(WQTransferReplaceFolder, NO); })];
+            [self presentViewController:warning animated:YES completion:nil];
+        })];
+    }
+    [alert addAction:wq_alert_action(applyAll ? @"Apply to All: On" : @"Apply to All: Off", UIAlertActionStyleDefault,
+        ^(UIAlertAction *__unused a) { [self askTransferConflict:path directory:directory applyAll:!applyAll completion:completion]; })];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)runTransfers:(NSArray<NSString *> *)paths identities:(NSArray *)identities
+       importedURLs:(NSArray<NSURL *> *)urls moving:(BOOL)moving
+{
+    if (![self canEditHere] || !paths.count || self.presentedViewController) return;
+    // Retain the clipboard on cancellation/failure, so unfinished moves can be
+    // retried. Identity checks make already-moved entries harmless on a retry.
+    NSArray *clipboard = gWQMovePaths;
+    NSString *directory = _path;
+    NSString *title = WQLocalized(urls ? @"Importing" : moving ? @"Move" : @"Copy");
+    WQScanCancellation *stop = [WQScanCancellation new];
+    WQTransferReport *report = [WQTransferReport new];
+    UIAlertController *hud = wq_alert_controller(WQVerbatim(title), @"Preparing…", UIAlertControllerStyleAlert);
+    [hud addAction:wq_alert_action(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *__unused action) {
+        [stop cancel];
+        // UIAlertAction dismisses itself. Keep a non-dismissible status until
+        // the current file has finished (and its rollback, if any, has ended).
+        UIAlertController *waiting = wq_alert_controller(@"Cancelling…", @"Finishing the current file safely…", UIAlertControllerStyleAlert);
+        [self presentViewController:waiting animated:YES completion:nil];
+    })];
+    [self presentViewController:hud animated:YES completion:nil];
+    dispatch_async(wq_io(), ^{
+        __block WQTransferChoice allFolders = WQTransferCancel, allFiles = WQTransferCancel;
+        __block NSTimeInterval lastUpdate = 0;
+        WQTransferChoice (^resolve)(NSString *, BOOL) = ^WQTransferChoice(NSString *path, BOOL folder) {
+            WQTransferChoice remembered = folder ? allFolders : allFiles;
+            if (remembered != WQTransferCancel) return remembered;
+            dispatch_semaphore_t answer = dispatch_semaphore_create(0);
+            __block WQTransferChoice choice = WQTransferCancel;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                void (^ask)(void) = ^{
+                    if (stop.isCancelled || !self.view.window) { [stop cancel]; dispatch_semaphore_signal(answer); return; }
+                    [self askTransferConflict:path directory:folder applyAll:NO completion:^(WQTransferChoice result, BOOL all) {
+                        choice = result;
+                        if (all) { if (folder) allFolders = result; else allFiles = result; }
+                        if (result == WQTransferCancel) [stop cancel];
+                        else [self presentViewController:hud animated:YES completion:nil];
+                        dispatch_semaphore_signal(answer);
+                    }];
+                };
+                if (self.presentedViewController) [self dismissViewControllerAnimated:YES completion:ask]; else ask();
+            });
+            // The worker waits; the UI remains free. No polling.
+            dispatch_semaphore_wait(answer, DISPATCH_TIME_FOREVER);
+            return choice;
+        };
+        void (^progress)(NSUInteger, NSUInteger, NSUInteger, NSString *) = ^(NSUInteger processed, NSUInteger copied, NSUInteger skipped, NSString *path) {
+            NSTimeInterval now = NSDate.date.timeIntervalSinceReferenceDate;
+            if (now - lastUpdate < 0.15) return;
+            lastUpdate = now;
+            NSString *text = WQLocalizedFormat(@"Processed: %lu · Copied: %lu · Skipped: %lu\n%@",
+                (unsigned long)processed, (unsigned long)copied, (unsigned long)skipped, path);
+            dispatch_async(dispatch_get_main_queue(), ^{ hud.message = text; });
+        };
+        NSMutableArray *remaining = [NSMutableArray new], *remainingIdentities = [NSMutableArray new];
+        for (NSUInteger index = 0; index < paths.count; index++) {
+            NSString *source = paths[index];
+            NSDictionary *identity = wq_identity_at(identities, index);
+            __block BOOL ok = NO;
+            if (!stop.isCancelled) {
+                NSString *dest = [directory stringByAppendingPathComponent:source.lastPathComponent];
+                if (urls) {
+                    NSURL *url = urls[index];
+                    BOOL scoped = [url startAccessingSecurityScopedResource];
+                    NSError *coordError = nil;
+                    // Preserve the existing file-provider/cloud coordination.
+                    [[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&coordError byAccessor:^(NSURL *readable) {
+                        ok = wq_transfer_item(readable.path, dest, NO, nil, stop, resolve, progress, report);
+                    }];
+                    if (scoped) [url stopAccessingSecurityScopedResource];
+                    if (coordError) [report recordFailure:source error:coordError.localizedDescription];
+                } else if (!identity) {
+                    [report recordFailure:source error:WQLocalized(@"The selected item has no verified identity. Select it again.")];
+                } else ok = wq_transfer_item(source, dest, moving, identity, stop, resolve, progress, report);
+            }
+            if (!ok || (moving && wq_item_identity(source))) {
+                [remaining addObject:source]; [remainingIdentities addObject:identity ?: (id)NSNull.null];
+            }
+        }
+        report.cancelled = stop.isCancelled;
+        NSString *summary = WQLocalizedFormat(@"Processed: %lu · Copied: %lu · Skipped: %lu\nErrors: %lu",
+            (unsigned long)report.processed, (unsigned long)report.copied, (unsigned long)report.skipped, (unsigned long)report.failed);
+        if (report.movedFolders) summary = [summary stringByAppendingFormat:@"\n%@", WQLocalizedFormat(@"Folders moved atomically: %lu", (unsigned long)report.movedFolders)];
+        if (report.cancelled) summary = [WQLocalized(@"Cancelled. Completed files were kept; unfinished source items remain.") stringByAppendingFormat:@"\n%@", summary];
+        if (report.errors.count) summary = [summary stringByAppendingFormat:@"\n\n%@", [report.errors componentsJoinedByString:@"\n"]];
+        wq_log(@"transfer result: %@", summary);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!urls && gWQMovePaths == clipboard) {
+                if (moving) wq_set_move_paths(remaining, remainingIdentities, NO);
+                else if (!report.failed && !report.cancelled) wq_set_move_paths(nil, nil, NO);
+            }
+            void (^finish)(void) = ^{
+                wq_alert(self, WQVerbatim(title), WQVerbatim(summary));
+                [self reload];
+                [NSNotificationCenter.defaultCenter postNotificationName:@"WQFilesChanged" object:nil];
+            };
+            if (self.presentedViewController) [self dismissViewControllerAnimated:YES completion:finish]; else finish();
+        });
+    });
+}
+
 - (void)runBusy:(NSString *)title failure:(NSString *)failureTitle
            work:(BOOL (^)(NSString **error, NSString **note))work
 {
@@ -3878,7 +4010,12 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls
 {
     if (!urls.count) return;
-    if (_importingFolder) { [self importFolders:urls]; return; }
+    if (_importingFolder) {
+        void (^start)(void) = ^{ [self importFolders:urls]; };
+        if (self.presentedViewController == controller) [self dismissViewControllerAnimated:YES completion:start];
+        else start();
+        return;
+    }
     // One file: the existing flow, which offers to replace a file of the same name.
     if (urls.count == 1) { [self importSingleFile:urls.firstObject.path]; return; }
     // Several files: when some names are taken, one question for all of them
@@ -3982,39 +4119,7 @@ static NSString *wq_free_name_in(NSString *dir, NSString *name, NSMutableSet<NSS
 
 - (void)importFolders:(NSArray<NSURL *> *)urls
 {
-    NSString *dir = _path;
-    [self runBusy:WQLocalized(@"Importing") failure:WQLocalizedNullable(@"Import failed") work:^BOOL(NSString **error, NSString **note) {
-        NSMutableSet<NSString *> *claimed = [NSMutableSet new];
-        NSMutableArray<NSString *> *renamed = [NSMutableArray new];
-        for (NSURL *url in urls) {
-            BOOL scoped = [url startAccessingSecurityScopedResource];
-            NSString *name = wq_free_name_in(dir, url.lastPathComponent, claimed);
-            __block BOOL ok = NO;
-            __block NSString *e = nil;
-            if (name) {
-                NSString *dest = [dir stringByAppendingPathComponent:name];
-                // A coordinated read makes cloud folders download first.
-                NSError *coordError = nil;
-                [[NSFileCoordinator new] coordinateReadingItemAtURL:url options:0 error:&coordError byAccessor:^(NSURL *readable) {
-                    NSString *copyError = nil;
-                    // All or nothing, never replacing an item that appeared meanwhile.
-                    ok = wq_copy_tree_new(readable.path, dest, nil, &copyError);
-                    e = copyError;
-                }];
-                if (coordError) e = e ?: coordError.localizedDescription;
-            } else {
-                e = WQLocalized(@"No free name in this folder");
-            }
-            if (scoped) [url stopAccessingSecurityScopedResource];
-            wq_log(@"import folder: %@ -> %@/%@: %@", url.path, dir, name, ok ? @"OK" : e);
-            if (!ok) { *error = [NSString stringWithFormat:@"%@: %@", url.lastPathComponent, e ?: @"failed"]; return NO; }
-            if (![name isEqualToString:url.lastPathComponent]) [renamed addObject:name];
-        }
-        if (renamed.count)
-            *note = WQLocalizedFormat(@"A folder with the same name already existed, so the import is named %@.",
-                     [renamed componentsJoinedByString:@", "]);
-        return YES;
-    }];
+    [self runTransfers:[urls valueForKey:@"path"] identities:nil importedURLs:urls moving:NO];
 }
 
 - (void)importSingleFile:(NSString *)source
@@ -4291,10 +4396,352 @@ static void wq_trace_navigation_bar(UINavigationController *nav, NSString *when)
 
 // Adds a Home button next to Back on screens two or more levels deep. Editors
 // guard Back, Home and the interactive edge swipe through WQUnsavedEditing.
-@interface WQNavigationController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate>
+@interface WQBrowserTab : NSObject
+@property (nonatomic, copy) NSArray<UIViewController *> *controllers;
+@property (nonatomic, strong) NSMutableArray<UIViewController *> *forward;
+@end
+@implementation WQBrowserTab
+- (instancetype)init { if ((self = [super init])) { _controllers = @[]; _forward = [NSMutableArray new]; } return self; }
 @end
 
-@implementation WQNavigationController
+@interface WQNavigationController : UINavigationController <UINavigationControllerDelegate, UIGestureRecognizerDelegate, WQBrowserTabs>
+@end
+
+@implementation WQNavigationController {
+    NSMutableArray<WQBrowserTab *> *_browserTabs;
+    NSUInteger _selectedBrowserTab;
+    BOOL _changingBrowserTab, _restoringBrowserTabs;
+    NSUInteger _browserRevision;
+    UIVisualEffectView *_browserStrip;
+    UIScrollView *_browserScroll;
+    UIStackView *_browserButtons;
+    UIButton *_browserForward;
+}
+
+- (NSString *)browserDefaultsKey
+{
+    NSString *root = NSStringFromClass(self.viewControllers.firstObject.class);
+    if ([root isEqual:@"WQRootViewController"] || [root isEqual:@"WQPrismHomeViewController"]) root = @"Home";
+    return [@"WQBrowserTabs.v1." stringByAppendingString:root];
+}
+
+- (void)viewDidAppear:(BOOL)animated
+{
+    [super viewDidAppear:animated];
+    UIViewController *root = self.viewControllers.firstObject;
+    // Home restores after its existing startup checks. Other app sections
+    // reconnect their own browser workspace when that section is first opened.
+    if ([root isKindOfClass:WQAppsViewController.class] ||
+        [NSStringFromClass(root.class) isEqual:@"WQPrismVaultViewController"])
+        [self wq_restoreTabsWithFallback:nil];
+}
+
+- (void)ensureBrowserTabs
+{
+    if (_browserTabs) return;
+    WQBrowserTab *tab = [WQBrowserTab new];
+    tab.controllers = self.viewControllers;
+    _browserTabs = [NSMutableArray arrayWithObject:tab];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(saveBrowserTabs)
+        name:UIApplicationDidEnterBackgroundNotification object:nil];
+}
+
+- (void)saveBrowserTabs
+{
+    if (!_browserTabs || _restoringBrowserTabs) return;
+    _browserTabs[_selectedBrowserTab].controllers = self.viewControllers;
+    NSMutableArray *snapshot = [NSMutableArray new];
+    for (WQBrowserTab *tab in _browserTabs) {
+        NSMutableArray *history = [NSMutableArray new], *forward = [NSMutableArray new];
+        for (NSUInteger direction = 0; direction < 2; direction++) {
+            for (UIViewController *vc in direction ? tab.forward : tab.controllers) {
+                if (![vc isKindOfClass:WQDirViewController.class]) continue;
+                WQDirViewController *dir = (WQDirViewController *)vc;
+                [(direction ? forward : history) addObject:@{@"path": dir.wq_path, @"title": dir.wq_folderTitle,
+                    @"readOnly": @(dir.readOnly), @"offset": dir.wq_scrollOffset}];
+            }
+        }
+        [snapshot addObject:@{@"history": history, @"forward": forward}];
+    }
+    NSString *key = [self browserDefaultsKey];
+    NSUInteger selected = _selectedBrowserTab;
+    // Coalesce the potentially blocking container-label lookups on the IO queue.
+    NSUInteger revision;
+    @synchronized (self) { revision = ++_browserRevision; }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(wq_io(), ^{
+        WQNavigationController *nav = weakSelf;
+        if (!nav) return;
+        @synchronized (nav) { if (revision != nav->_browserRevision) return; }
+        NSMutableArray *savedTabs = [NSMutableArray new];
+        for (NSDictionary *tab in snapshot) {
+            NSMutableDictionary *saved = [NSMutableDictionary new];
+            for (NSString *direction in @[@"history", @"forward"]) {
+                NSMutableArray *entries = [NSMutableArray new];
+                for (NSDictionary *entry in tab[direction]) {
+                    NSDictionary *location = WQTabSaveLocation(WQCanonicalVarPath(entry[@"path"]), WQCanonicalVarPath(NSHomeDirectory()),
+                        ^NSString *(NSString *container) { return wq_bundle_id_for_container(container) ?: wq_group_id_for_container(container) ?: wq_container_label(container); });
+                    if (!location) continue;
+                    NSMutableDictionary *value = [entry mutableCopy];
+                    [value removeObjectForKey:@"path"]; value[@"location"] = location;
+                    [entries addObject:value];
+                }
+                saved[direction] = entries;
+            }
+            [savedTabs addObject:saved];
+        }
+        [NSUserDefaults.standardUserDefaults setObject:@{@"tabs": savedTabs, @"selected": @(selected)} forKey:key];
+    });
+}
+
+- (void)wq_restoreTabsWithFallback:(NSDictionary *)last
+{
+    if (_browserTabs || _restoringBrowserTabs || [NSUserDefaults.standardUserDefaults boolForKey:kWQReopenOffPref]) return;
+    NSDictionary *saved = [NSUserDefaults.standardUserDefaults dictionaryForKey:[self browserDefaultsKey]];
+    NSArray *tabs = [saved[@"tabs"] isKindOfClass:NSArray.class] ? saved[@"tabs"] : nil;
+    // Legacy UUID paths have no stable identity; never reopen them blindly.
+    if (!tabs.count && [last[@"path"] isKindOfClass:NSString.class]) {
+        NSString *path = WQCanonicalVarPath(last[@"path"]);
+        BOOL containerChild = NO;
+        for (NSString *base in WQTabContainerRoots()) if ([path hasPrefix:[base stringByAppendingString:@"/"]]) containerChild = YES;
+        if (!containerChild) tabs = @[@{@"history": @[@{@"location": @{@"kind": @"absolute", @"path": path},
+            @"title": last[@"title"] ?: path.lastPathComponent, @"readOnly": last[@"readOnly"] ?: @NO, @"offset": @0}], @"forward": @[]}];
+    }
+    if (!tabs.count) return;
+    _restoringBrowserTabs = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(wq_io(), ^{
+        NSMutableArray *candidates = [NSMutableArray arrayWithArray:wq_ls_container_paths(nil) ?: @[]];
+        [candidates addObjectsFromArray:wq_ls_bundle_containers()];
+        // One fresh LaunchServices snapshot for the entire restored workspace.
+        NSMutableSet *wanted = [NSMutableSet new];
+        for (id tab in tabs) if ([tab isKindOfClass:NSDictionary.class])
+            for (NSString *direction in @[@"history", @"forward"])
+                for (id entry in [tab[direction] isKindOfClass:NSArray.class] ? tab[direction] : @[])
+                    if ([entry isKindOfClass:NSDictionary.class] && [entry[@"location"] isKindOfClass:NSDictionary.class] &&
+                        [entry[@"location"][@"identifier"] isKindOfClass:NSString.class]) [wanted addObject:entry[@"location"][@"identifier"]];
+        NSMutableDictionary *labels = [NSMutableDictionary new];
+        for (NSString *candidate in [NSOrderedSet orderedSetWithArray:candidates]) {
+            NSString *label = wq_bundle_id_for_container(candidate) ?: wq_group_id_for_container(candidate);
+            if (!label || ![wanted containsObject:label]) continue;
+            struct stat st;
+            if (!wq_stat(candidate, &st) || !S_ISDIR(st.st_mode)) continue;
+            labels[candidate] = label;
+        }
+        NSMutableArray *resolvedTabs = [NSMutableArray new];
+        for (id raw in tabs) {
+            if (![raw isKindOfClass:NSDictionary.class]) continue;
+            NSMutableDictionary *resolved = [NSMutableDictionary new];
+            for (NSString *direction in @[@"history", @"forward"]) {
+                NSMutableArray *entries = [NSMutableArray new];
+                for (id entry in [raw[direction] isKindOfClass:NSArray.class] ? raw[direction] : @[]) {
+                    if (![entry isKindOfClass:NSDictionary.class]) continue;
+                    NSString *path = WQTabRestoreLocation(entry[@"location"], WQCanonicalVarPath(NSHomeDirectory()), labels.allKeys,
+                        ^NSString *(NSString *container) { return labels[container]; },
+                        ^BOOL(NSString *folder) { struct stat st; return wq_stat(folder, &st) && S_ISDIR(st.st_mode); });
+                    if (!path) continue;
+                    NSMutableDictionary *value = [entry mutableCopy]; value[@"path"] = path;
+                    [entries addObject:value];
+                }
+                resolved[direction] = entries;
+            }
+            [resolvedTabs addObject:resolved];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            WQNavigationController *nav = weakSelf;
+            if (!nav) return;
+            nav->_restoringBrowserTabs = NO;
+            if (nav.viewControllers.count != 1 || nav.presentedViewController || !resolvedTabs.count) return;
+            [nav ensureBrowserTabs]; [nav->_browserTabs removeAllObjects];
+            for (NSDictionary *savedTab in resolvedTabs) {
+                WQBrowserTab *tab = [WQBrowserTab new];
+                for (NSString *direction in @[@"history", @"forward"]) {
+                    NSMutableArray *controllers = [NSMutableArray new];
+                    if ([direction isEqual:@"history"]) [controllers addObject:nav.viewControllers.firstObject];
+                    for (NSDictionary *entry in savedTab[direction]) {
+                        WQDirViewController *dir = [[WQDirViewController alloc] initWithPath:entry[@"path"]
+                            title:[entry[@"title"] isKindOfClass:NSString.class] ? entry[@"title"] : nil];
+                        dir.readOnly = [entry[@"readOnly"] boolValue];
+                        if ([entry[@"offset"] isKindOfClass:NSNumber.class]) [dir wq_restoreScrollOffset:entry[@"offset"]];
+                        [controllers addObject:dir];
+                    }
+                    if ([direction isEqual:@"history"]) tab.controllers = controllers; else tab.forward = controllers;
+                }
+                [nav->_browserTabs addObject:tab];
+            }
+            NSUInteger index = [saved[@"selected"] respondsToSelector:@selector(unsignedIntegerValue)] ? [saved[@"selected"] unsignedIntegerValue] : 0;
+            nav->_selectedBrowserTab = MIN(index, nav->_browserTabs.count - 1);
+            [nav activateBrowserTab:nav->_selectedBrowserTab];
+        });
+    });
+}
+
+- (void)activateBrowserTab:(NSUInteger)index
+{
+    if (index >= _browserTabs.count || self.presentedViewController || self.transitionCoordinator) return;
+    // Store current scroll before UIKit can discard/reload a retained view.
+    UIViewController *current = self.topViewController;
+    if ([current isKindOfClass:WQDirViewController.class]) {
+        WQDirViewController *dir = (WQDirViewController *)current;
+        [dir wq_restoreScrollOffset:dir.wq_scrollOffset];
+    }
+    _selectedBrowserTab = index;
+    _changingBrowserTab = YES;
+    [self setViewControllers:_browserTabs[index].controllers animated:NO];
+    _changingBrowserTab = NO;
+    [self updateBrowserStrip]; [self saveBrowserTabs];
+}
+
+- (void)wq_openNewTabAtPath:(NSString *)path title:(NSString *)title readOnly:(BOOL)readOnly
+{
+    if (self.presentedViewController || self.transitionCoordinator) return;
+    [self ensureBrowserTabs];
+    _browserTabs[_selectedBrowserTab].controllers = self.viewControllers;
+    WQDirViewController *dir = [[WQDirViewController alloc] initWithPath:path title:title];
+    dir.readOnly = readOnly;
+    WQBrowserTab *tab = [WQBrowserTab new];
+    tab.controllers = @[self.viewControllers.firstObject, dir];
+    [_browserTabs addObject:tab];
+    [self activateBrowserTab:_browserTabs.count - 1];
+}
+
+- (void)newBrowserTab
+{
+    for (UIViewController *vc in self.viewControllers.reverseObjectEnumerator) {
+        if (![vc isKindOfClass:WQDirViewController.class]) continue;
+        WQDirViewController *dir = (WQDirViewController *)vc;
+        [self wq_openNewTabAtPath:dir.wq_path title:dir.wq_folderTitle readOnly:dir.readOnly]; return;
+    }
+    [self ensureBrowserTabs];
+    WQBrowserTab *tab = [WQBrowserTab new]; tab.controllers = @[self.viewControllers.firstObject];
+    [_browserTabs addObject:tab]; [self activateBrowserTab:_browserTabs.count - 1];
+}
+
+- (void)browserTabPressed:(UIButton *)sender { [self activateBrowserTab:(NSUInteger)sender.tag]; }
+
+- (void)closeBrowserTabAfterConfirming:(NSArray<UIViewController *> *)controllers at:(NSUInteger)index then:(void (^)(void))done
+{
+    if (index == controllers.count) { done(); return; }
+    UIViewController<WQUnsavedEditing> *vc = (id)controllers[index];
+    void (^next)(void) = ^{ [self closeBrowserTabAfterConfirming:controllers at:index + 1 then:done]; };
+    if ([vc conformsToProtocol:@protocol(WQUnsavedEditing)] && vc.wq_needsLeaveConfirmation) {
+        // Editor confirmations present from their own controller: make the
+        // retained editor visible before asking to discard any unsaved changes.
+        if (self.topViewController != vc) {
+            NSMutableArray *visible = [NSMutableArray arrayWithObject:self.viewControllers.firstObject];
+            if (vc != self.viewControllers.firstObject) [visible addObject:vc];
+            _changingBrowserTab = YES;
+            [self setViewControllers:visible animated:NO];
+            _changingBrowserTab = NO;
+        }
+        [vc confirmLeaveThen:next];
+    } else next();
+}
+
+- (void)closeBrowserTab:(UIButton *)sender
+{
+    NSUInteger index = (NSUInteger)sender.tag;
+    if (index >= _browserTabs.count || self.presentedViewController || self.transitionCoordinator) return;
+    [self activateBrowserTab:index];
+    WQBrowserTab *tab = _browserTabs[index];
+    [self closeBrowserTabAfterConfirming:[tab.controllers arrayByAddingObjectsFromArray:tab.forward] at:0 then:^{
+        if (self->_browserTabs.count == 1) {
+            tab.controllers = @[self.viewControllers.firstObject]; [tab.forward removeAllObjects];
+        } else [self->_browserTabs removeObjectAtIndex:index];
+        [self activateBrowserTab:MIN(index, self->_browserTabs.count - 1)];
+    }];
+}
+
+- (void)browserForward
+{
+    WQBrowserTab *tab = _browserTabs[_selectedBrowserTab];
+    if (!tab.forward.count || self.presentedViewController || self.transitionCoordinator) return;
+    UIViewController *next = tab.forward.firstObject; [tab.forward removeObjectAtIndex:0];
+    _changingBrowserTab = YES;
+    [self pushViewController:next animated:NO];
+    _changingBrowserTab = NO;
+    tab.controllers = self.viewControllers;
+    [self updateBrowserStrip]; [self saveBrowserTabs];
+}
+
+- (void)updateBrowserStrip
+{
+    if (!_browserTabs) return;
+    if (!_browserStrip) {
+        _browserStrip = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+        _browserStrip.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.view addSubview:_browserStrip];
+        _browserScroll = [UIScrollView new]; _browserScroll.showsHorizontalScrollIndicator = NO;
+        _browserScroll.translatesAutoresizingMaskIntoConstraints = NO;
+        [_browserStrip.contentView addSubview:_browserScroll];
+        _browserButtons = [UIStackView new]; _browserButtons.spacing = 4;
+        _browserButtons.alignment = UIStackViewAlignmentCenter; _browserButtons.translatesAutoresizingMaskIntoConstraints = NO;
+        [_browserScroll addSubview:_browserButtons];
+        UIButton *add = [UIButton buttonWithType:UIButtonTypeSystem];
+        [add setImage:[UIImage systemImageNamed:@"plus"] forState:UIControlStateNormal];
+        add.accessibilityLabel = WQLocalized(@"New Tab"); add.accessibilityIdentifier = @"browser.newTab";
+        [add addTarget:self action:@selector(newBrowserTab) forControlEvents:UIControlEventTouchUpInside];
+        _browserForward = [UIButton buttonWithType:UIButtonTypeSystem];
+        [_browserForward setImage:[UIImage systemImageNamed:@"chevron.forward"] forState:UIControlStateNormal];
+        _browserForward.accessibilityLabel = WQLocalized(@"Forward");
+        [_browserForward addTarget:self action:@selector(browserForward) forControlEvents:UIControlEventTouchUpInside];
+        for (UIButton *button in @[add, _browserForward]) { button.translatesAutoresizingMaskIntoConstraints = NO; [_browserStrip.contentView addSubview:button]; }
+        [NSLayoutConstraint activateConstraints:@[
+            [_browserStrip.topAnchor constraintEqualToAnchor:self.navigationBar.bottomAnchor],
+            [_browserStrip.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor],
+            [_browserStrip.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor],
+            [_browserStrip.heightAnchor constraintEqualToConstant:44],
+            [_browserForward.leadingAnchor constraintEqualToAnchor:_browserStrip.contentView.leadingAnchor],
+            [_browserForward.topAnchor constraintEqualToAnchor:_browserStrip.contentView.topAnchor],
+            [_browserForward.bottomAnchor constraintEqualToAnchor:_browserStrip.contentView.bottomAnchor],
+            [_browserForward.widthAnchor constraintEqualToConstant:36],
+            [add.trailingAnchor constraintEqualToAnchor:_browserStrip.contentView.trailingAnchor],
+            [add.topAnchor constraintEqualToAnchor:_browserStrip.contentView.topAnchor], [add.bottomAnchor constraintEqualToAnchor:_browserStrip.contentView.bottomAnchor],
+            [add.widthAnchor constraintEqualToConstant:44],
+            [_browserScroll.leadingAnchor constraintEqualToAnchor:_browserForward.trailingAnchor], [_browserScroll.trailingAnchor constraintEqualToAnchor:add.leadingAnchor],
+            [_browserScroll.topAnchor constraintEqualToAnchor:_browserStrip.contentView.topAnchor], [_browserScroll.bottomAnchor constraintEqualToAnchor:_browserStrip.contentView.bottomAnchor],
+            [_browserButtons.leadingAnchor constraintEqualToAnchor:_browserScroll.contentLayoutGuide.leadingAnchor],
+            [_browserButtons.trailingAnchor constraintEqualToAnchor:_browserScroll.contentLayoutGuide.trailingAnchor],
+            [_browserButtons.topAnchor constraintEqualToAnchor:_browserScroll.contentLayoutGuide.topAnchor],
+            [_browserButtons.bottomAnchor constraintEqualToAnchor:_browserScroll.contentLayoutGuide.bottomAnchor],
+            [_browserButtons.heightAnchor constraintEqualToAnchor:_browserScroll.frameLayoutGuide.heightAnchor]]];
+    }
+    for (UIView *view in _browserButtons.arrangedSubviews) { [_browserButtons removeArrangedSubview:view]; [view removeFromSuperview]; }
+    for (NSUInteger index = 0; index < _browserTabs.count; index++) {
+        WQBrowserTab *tab = _browserTabs[index];
+        NSString *title = WQLocalized(@"Home");
+        for (UIViewController *vc in tab.controllers.reverseObjectEnumerator)
+            if ([vc isKindOfClass:WQDirViewController.class]) { title = ((WQDirViewController *)vc).wq_folderTitle; break; }
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *config = index == _selectedBrowserTab ? [UIButtonConfiguration tintedButtonConfiguration] : [UIButtonConfiguration plainButtonConfiguration];
+        config.title = title; config.cornerStyle = UIButtonConfigurationCornerStyleMedium;
+        button.configuration = config; button.tag = (NSInteger)index;
+        button.accessibilityIdentifier = [NSString stringWithFormat:@"browser.tab.%lu", (unsigned long)index];
+        button.titleLabel.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [button.widthAnchor constraintGreaterThanOrEqualToConstant:70].active = YES;
+        [button.widthAnchor constraintLessThanOrEqualToConstant:180].active = YES;
+        [button addTarget:self action:@selector(browserTabPressed:) forControlEvents:UIControlEventTouchUpInside];
+        [_browserButtons addArrangedSubview:button];
+        UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+        [close setImage:[UIImage systemImageNamed:@"xmark"] forState:UIControlStateNormal]; close.tag = (NSInteger)index;
+        close.accessibilityLabel = WQLocalizedFormat(@"Close Tab: %@", title);
+        close.accessibilityIdentifier = [NSString stringWithFormat:@"browser.close.%lu", (unsigned long)index];
+        [close addTarget:self action:@selector(closeBrowserTab:) forControlEvents:UIControlEventTouchUpInside];
+        [close.widthAnchor constraintEqualToConstant:36].active = YES; [close.heightAnchor constraintEqualToConstant:44].active = YES;
+        [_browserButtons addArrangedSubview:close];
+    }
+    _browserForward.enabled = _browserTabs[_selectedBrowserTab].forward.count > 0;
+    UIViewController *top = self.topViewController;
+    if (!objc_getAssociatedObject(top, @selector(updateBrowserStrip))) {
+        UIEdgeInsets insets = top.additionalSafeAreaInsets; insets.top += 44; top.additionalSafeAreaInsets = insets;
+        objc_setAssociatedObject(top, @selector(updateBrowserStrip), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [self.view bringSubviewToFront:_browserStrip];
+    [_browserButtons layoutIfNeeded];
+    NSUInteger position = _selectedBrowserTab * 2;
+    if (position < _browserButtons.arrangedSubviews.count)
+        [_browserScroll scrollRectToVisible:_browserButtons.arrangedSubviews[position].frame animated:NO];
+}
 
 - (void)viewDidLoad
 {
@@ -4322,6 +4769,11 @@ static void wq_trace_navigation_bar(UINavigationController *nav, NSString *when)
 
 - (void)navigationController:(UINavigationController *)nav willShowViewController:(UIViewController *)vc animated:(BOOL)animated
 {
+    if ([vc isKindOfClass:WQDirViewController.class]) [self ensureBrowserTabs];
+    if (_browserTabs && !objc_getAssociatedObject(vc, @selector(updateBrowserStrip))) {
+        UIEdgeInsets insets = vc.additionalSafeAreaInsets; insets.top += 44; vc.additionalSafeAreaInsets = insets;
+        objc_setAssociatedObject(vc, @selector(updateBrowserStrip), @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     BOOL toolbar = [vc isKindOfClass:WQDirViewController.class] && [(WQDirViewController *)vc wq_wantsToolbar];
     [nav setToolbarHidden:!toolbar animated:animated];
     NSUInteger depth = [nav.viewControllers indexOfObject:vc];
@@ -4364,6 +4816,18 @@ static void wq_pass_through_edge_effects(UIView *root)
 {
     (void)animated;
     wq_pass_through_edge_effects(vc.view);
+    if (_browserTabs && !_changingBrowserTab) {
+        WQBrowserTab *tab = _browserTabs[_selectedBrowserTab];
+        NSArray *old = tab.controllers, *now = self.viewControllers;
+        BOOL prefix = now.count < old.count;
+        for (NSUInteger i = 0; prefix && i < now.count; i++) prefix = now[i] == old[i];
+        if (prefix) {
+            NSIndexSet *indexes = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange(0, old.count - now.count)];
+            [tab.forward insertObjects:[old subarrayWithRange:NSMakeRange(now.count, old.count - now.count)] atIndexes:indexes];
+        } else if (![old isEqualToArray:now]) [tab.forward removeAllObjects];
+        tab.controllers = now;
+        [self updateBrowserStrip]; [self saveBrowserTabs];
+    }
 #if WQ_TOUCH_TRACE
     wq_trace_navigation_bar(nav, [NSString stringWithFormat:@"shown %@ \"%@\"", NSStringFromClass(vc.class), vc.title ?: @""]);
 #else
@@ -5493,6 +5957,10 @@ static BOOL wq_start_screen_show_warnings(UIViewController *screen, NSArray<WQHe
 // they're not interrupted).
 static void wq_start_screen_reopen(UIViewController *screen, NSDictionary *last)
 {
+    if ([screen.navigationController conformsToProtocol:@protocol(WQBrowserTabs)]) {
+        [(id<WQBrowserTabs>)screen.navigationController wq_restoreTabsWithFallback:last];
+        return;
+    }
     NSString *path = last[@"path"];
     if (![path isKindOfClass:NSString.class]) return;
     __weak UIViewController *weakScreen = screen;
@@ -7523,6 +7991,10 @@ static UIViewController *wq_top_view_controller(void);
 @property (nonatomic, strong) UIWindow *window;
 @end
 
+#if defined(WQ_SIMULATOR_SMOKE) && TARGET_OS_SIMULATOR
+#import "tests/WQBrowserSmoke.inc"
+#endif
+
 @implementation WQSceneDelegate
 
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options
@@ -7535,12 +8007,23 @@ static UIViewController *wq_top_view_controller(void);
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
 #endif
     window.rootViewController = wq_make_root_view_controller();
+#if defined(WQ_SIMULATOR_SMOKE) && TARGET_OS_SIMULATOR
+    NSString *smokePhase = NSProcessInfo.processInfo.environment[@"WQ_UI_SMOKE"];
+    if (smokePhase) {
+        [NSUserDefaults.standardUserDefaults setBool:NO forKey:kWQReopenOffPref];
+        UIViewController *root = [UIViewController new]; root.title = @"Simulator Fixtures";
+        window.rootViewController = [[WQNavigationController alloc] initWithRootViewController:root];
+    }
+#endif
     [window makeKeyAndVisible];
     self.window = window;
     [self applyThemeTint];
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applyThemeTint)
                                                name:WQThemeChangedNotification object:nil];
     if (options.URLContexts.count) [self scene:scene openURLContexts:options.URLContexts];
+#if defined(WQ_SIMULATOR_SMOKE) && TARGET_OS_SIMULATOR
+    if (smokePhase) dispatch_async(dispatch_get_main_queue(), ^{ WQRunBrowserSmoke(window, smokePhase); });
+#endif
 }
 
 // A theme's accent colors the whole window (the iPad's floating tab bar only

@@ -78,6 +78,8 @@ compile_run WQAccessMutationTests WQLocalization.m tests/WQAccessMutationTests.m
 compile_run WQAccessTreeTests WQLocalization.m tests/WQAccessTreeTests.m WQCore.m
 compile_run WQAccessMeasureTests WQLocalization.m tests/WQAccessMeasureTests.m WQCore.m
 compile_run WQAccessCopyTests WQLocalization.m tests/WQAccessCopyTests.m WQCore.m
+compile_run WQTransferTests WQLocalization.m tests/WQTransferTests.m WQCore.m
+compile_run WQTabStateTests tests/WQTabStateTests.m
 compile_run WQAccessScanTests WQLocalization.m tests/WQAccessScanTests.m WQCore.m
 compile_run WQScanRecoveryTests -DWQ_ACCESS_TESTING WQScanTask.m WQLocalization.m tests/WQScanRecoveryTests.m WQCore.m
 compile_run WQScanInodeCheckpointTests WQLocalization.m tests/WQScanInodeCheckpointTests.m WQCore.m

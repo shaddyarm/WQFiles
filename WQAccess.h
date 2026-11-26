@@ -1,6 +1,7 @@
 //
 //  WQAccess.h
 //  WQ Files
+//  Modified 2026-11-26: cancellable browser transfer API.
 //
 //  File access outside the sandbox through the worse_query technique by
 //  Taj C (forcequit), https://github.com/forcequitOS/worse_query,
@@ -253,6 +254,26 @@ BOOL wq_copy_contents(NSString *srcDir, NSString *dstDir, NSString *_Nullable *_
 // leaves nothing at dstDir. Once it returns YES the copy is published.
 BOOL wq_copy_tree_new(NSString *srcDir, NSString *dstDir, BOOL (^_Nullable cancelled)(void),
                       NSString *_Nullable *_Nullable errorText);
+
+typedef NS_ENUM(NSInteger, WQTransferChoice) {
+    WQTransferCancel, WQTransferMergeReplace, WQTransferMergeSkip, WQTransferReplaceFolder
+};
+@interface WQTransferReport : NSObject
+@property (nonatomic) NSUInteger processed, copied, skipped, failed;
+@property (nonatomic) NSUInteger movedFolders; // Atomic whole-folder moves need no counting prepass.
+@property (nonatomic) BOOL cancelled;
+@property (nonatomic, readonly) NSArray<NSString *> *errors;
+- (void)recordFailure:(NSString *)path error:(NSString *_Nullable)error;
+@end
+// Synchronous: call only on the mutation queue. Folder policy applies to its
+// entire subtree. Cancellation finishes the current file before stopping;
+// committed files remain. A move never removes an uncommitted/skipped source.
+// resolve is called only for the selected item's conflict, never per child.
+BOOL wq_transfer_item(NSString *source, NSString *destination, BOOL moving,
+    NSDictionary<NSString *, NSNumber *> *_Nullable identity, WQScanCancellation *cancellation,
+    WQTransferChoice (^resolve)(NSString *path, BOOL directory),
+    void (^progress)(NSUInteger processed, NSUInteger copied, NSUInteger skipped, NSString *path),
+    WQTransferReport *report);
 
 // MCM container identifier (bundle or group id) of a container folder.
 NSString *_Nullable wq_container_label(NSString *dir);

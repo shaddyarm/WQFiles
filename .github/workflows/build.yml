@@ -1,0 +1,80 @@
+name: Build WQFiles IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      simulator_smoke:
+        description: Run local-fixture browser smoke checks on iOS Simulator
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wqfiles-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Record Xcode and SDK
+        run: |
+          mkdir -p .work/ci
+          {
+            xcodebuild -version
+            xcode-select -p
+            xcrun --sdk iphoneos --show-sdk-version
+            xcrun --sdk iphonesimulator --show-sdk-version
+            uname -m
+          } 2>&1 | tee .work/ci/toolchain.log
+          git archive --format=zip --output=.work/ci/WQFiles-source.zip HEAD
+
+      - name: Test and build ARM64 IPA with original signing policy
+        run: |
+          set -o pipefail
+          bash ./build.sh 2>&1 | tee .work/ci/build.log
+
+      - name: Upload IPA and corresponding GPL source
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: WQFiles-arm64-GBox
+          path: |
+            WQFiles.ipa
+            .work/ci/WQFiles-source.zip
+            LICENSE
+            MODIFICATIONS.md
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run Simulator browser checks on disposable fixtures
+        if: ${{ inputs.simulator_smoke }}
+        run: |
+          set -o pipefail
+          bash tests/run_simulator_smoke.sh 2>&1 | tee .work/ci/simulator.log
+
+      - name: Upload diagnostics (including failures)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: WQFiles-build-diagnostics
+          path: |
+            .work/ci/*.log
+            .work/ci/*.json
+            .work/ci/*.png
+            .work/ci/*status.txt
+            .work/tests/**/*.log
+          include-hidden-files: true
+          if-no-files-found: warn
+          retention-days: 14

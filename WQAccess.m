@@ -1,6 +1,7 @@
 //
 //  WQAccess.m
 //  WQ Files
+//  Modified 2026-11-26: backup-preserving recursive browser transfers.
 //
 //  Sandbox extension technique: worse_query by Taj C (forcequit),
 //  https://github.com/forcequitOS/worse_query, GPL-3.0-or-later.
@@ -4009,6 +4010,267 @@ BOOL wq_copy_tree_new(NSString *srcDir, NSString *dstDir, BOOL (^cancelled)(void
     }
     if (!ok && errorText) *errorText = error ?: WQLocalized(@"Copying failed.");
     return ok;
+}
+
+#pragma mark - Browser transfers (merge never deletes destination directories)
+
+@implementation WQTransferReport {
+    NSMutableArray<NSString *> *_messages;
+}
+- (instancetype)init { if ((self = [super init])) _messages = [NSMutableArray new]; return self; }
+- (NSArray<NSString *> *)errors { return [_messages copy]; }
+- (void)recordFailure:(NSString *)path error:(NSString *)error
+{
+    self.failed++;
+    NSString *message = [NSString stringWithFormat:@"%@: %@", path, error ?: WQLocalized(@"Unknown error")];
+    if (_messages.count < 20) [_messages addObject:message];
+    wq_log(@"transfer: %@", message);
+}
+@end
+
+@interface WQTransferFrame : NSObject {
+@public
+    WQTreeFrame *source;
+    NSString *destination;
+    int fd;
+}
+@end
+@implementation WQTransferFrame
+- (instancetype)init { if ((self = [super init])) fd = -1; return self; }
+- (void)dealloc { if (fd >= 0) close(fd); }
+@end
+
+// New files use APFS cloning when available, then the existing bounded-memory
+// streaming writer. Publish from a private sibling, never over a racing item.
+static BOOL wq_transfer_create(NSString *src, NSString *dst, NSString **error)
+{
+    NSString *parentPath = dst.stringByDeletingLastPathComponent;
+    int parent = wq_open_directory_flags(parentPath, O_SEARCH);
+    int in = wq_open(src, O_RDONLY, 0);
+    if (parent < 0 || in < 0) {
+        if (error) *error = wq_errno(errno);
+        if (parent >= 0) close(parent);
+        if (in >= 0) close(in);
+        return NO;
+    }
+    NSString *stage = [@".wq-transfer-" stringByAppendingString:NSUUID.UUID.UUIDString];
+    NSString *stagePath = [parentPath stringByAppendingPathComponent:stage];
+    struct stat before, after;
+    BOOL ok = fstat(in, &before) == 0 && S_ISREG(before.st_mode);
+    if (ok) {
+        if (fclonefileat(in, parent, stage.fileSystemRepresentation, 0) == 0) {
+            int cloned = openat(parent, stage.fileSystemRepresentation, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            ok = cloned >= 0 && fsync(cloned) == 0;
+            if (cloned >= 0) close(cloned);
+        } else if (errno != EEXIST) {
+            ok = wq_create_file_from(stagePath, src, error);
+        } else ok = NO;
+    }
+    if (ok) ok = fstat(in, &after) == 0 &&
+        [wq_version_for_stat(&before) isEqualToDictionary:wq_version_for_stat(&after)];
+    close(in);
+    NSString *refusal = wq_sqlite_is_companion(dst.lastPathComponent) ? wq_sqlite_family_refusal(dst) : nil;
+    if (refusal) { ok = NO; if (error) *error = refusal; }
+    if (ok) ok = wq_directory_current(parentPath, parent) &&
+        renameatx_np(parent, stage.fileSystemRepresentation, parent, dst.lastPathComponent.fileSystemRepresentation, RENAME_EXCL) == 0;
+    int saved = errno;
+    if (ok) ok = fsync(parent) == 0;
+    else unlinkat(parent, stage.fileSystemRepresentation, 0);
+    close(parent);
+    if (!ok && error && !*error) *error = wq_errno(saved ?: EIO);
+    return ok;
+}
+
+// No source backup is needed for a move: the durable destination owns its bytes.
+// Unlike a recursive delete, rmdir preserves skipped/failed/new source children.
+static BOOL wq_transfer_remove_source(NSString *path, const struct stat *before, BOOL directory, NSString **error)
+{
+    int parent = wq_open_directory_flags(path.stringByDeletingLastPathComponent, O_SEARCH);
+    struct stat now;
+    BOOL ok = parent >= 0 && fstatat(parent, path.lastPathComponent.fileSystemRepresentation, &now, AT_SYMLINK_NOFOLLOW) == 0 &&
+        WQSameObject(&now, before) && ((now.st_mode & S_IFMT) == (before->st_mode & S_IFMT));
+    if (ok) ok = wq_directory_current(path.stringByDeletingLastPathComponent, parent);
+    if (ok && !directory) ok = [wq_version_for_stat(&now) isEqualToDictionary:wq_version_for_stat(before)];
+    WQ_TREE_HOOK(@"transferBeforeRemove", path);
+    struct stat final;
+    if (ok && !directory) ok = fstatat(parent, path.lastPathComponent.fileSystemRepresentation, &final, AT_SYMLINK_NOFOLLOW) == 0 &&
+        [wq_version_for_stat(&final) isEqualToDictionary:wq_version_for_stat(before)];
+    if (ok) ok = wq_entry_is(parent, path.lastPathComponent.fileSystemRepresentation, &now) &&
+        unlinkat(parent, path.lastPathComponent.fileSystemRepresentation, directory ? AT_REMOVEDIR : 0) == 0;
+    int saved = errno;
+    if (ok) ok = fsync(parent) == 0;
+    if (parent >= 0) close(parent);
+    if (!ok && directory && (saved == ENOTEMPTY || saved == EEXIST)) return YES;
+    if (!ok && error) *error = wq_errno(saved ?: EAGAIN);
+    return ok;
+}
+
+BOOL wq_transfer_item(NSString *sourcePath, NSString *destinationPath, BOOL moving, NSDictionary *identity,
+    WQScanCancellation *cancellation, WQTransferChoice (^resolve)(NSString *, BOOL),
+    void (^progress)(NSUInteger, NSUInteger, NSUInteger, NSString *), WQTransferReport *report)
+{
+    NSString *src = WQCanonicalVarPath(sourcePath), *dst = WQCanonicalVarPath(destinationPath);
+    NSString *error = nil;
+    NSUInteger failuresBefore = report.failed;
+    struct stat root = {0}, target = {0};
+    if (cancellation.isCancelled) { report.cancelled = YES; return NO; }
+    if (!WQAbsolutePathGrammar(src) || !WQAbsolutePathGrammar(dst) ||
+        [src isEqualToString:dst] || [dst hasPrefix:[src stringByAppendingString:@"/"]] ||
+        [src hasPrefix:[dst stringByAppendingString:@"/"]] || wq_is_backup_storage_path(dst) ||
+        (moving && (wq_is_backup_storage_path(src) || wq_is_protected_folder(src) || wq_holds_backup_storage(src)))) {
+        [report recordFailure:src error:WQLocalized(@"Cannot safely transfer these paths")]; return NO;
+    }
+    if (!wq_stat(src, &root) || !wq_identity_matches(identity, &root) || !(S_ISREG(root.st_mode) || S_ISDIR(root.st_mode))) {
+        [report recordFailure:src error:WQLocalized(@"The selected item changed or is not a regular file or folder")]; return NO;
+    }
+    if (S_ISREG(root.st_mode)) {
+        int readable = wq_open(src, O_RDONLY, 0); // Grant once, including single-file replacements across containers.
+        struct stat opened;
+        BOOL valid = readable >= 0 && fstat(readable, &opened) == 0 && WQSameObject(&opened, &root);
+        if (readable >= 0) close(readable);
+        if (!valid) { [report recordFailure:src error:wq_errno(errno ?: EAGAIN)]; return NO; }
+    }
+    BOOL exists = wq_stat(dst, &target);
+    if (!exists && errno != ENOENT) { [report recordFailure:dst error:wq_errno(errno)]; return NO; }
+    if (exists && ((root.st_mode & S_IFMT) != (target.st_mode & S_IFMT) || WQSameObject(&root, &target))) {
+        [report recordFailure:dst error:WQLocalized(@"File/folder type conflict or identical source and destination. Nothing was replaced.")]; return NO;
+    }
+    if (moving && !exists && [src.lastPathComponent isEqual:dst.lastPathComponent]) {
+        progress(report.processed, report.copied, report.skipped, src);
+        // Keep WQ's O(1) same-volume rename for ordinary moves. A merge or
+        // cross-volume fallback uses the per-file commit path below.
+        if (wq_move_expecting(src, dst.stringByDeletingLastPathComponent, identity, &error)) {
+            if (S_ISDIR(root.st_mode)) report.movedFolders++;
+            else { report.processed++; report.copied++; }
+            return YES;
+        }
+    }
+    WQTransferChoice policy = exists ? resolve(dst, S_ISDIR(root.st_mode)) : WQTransferMergeReplace;
+    if (policy == WQTransferCancel || cancellation.isCancelled) { [cancellation cancel]; report.cancelled = YES; return NO; }
+    struct stat approved;
+    if (exists && (!wq_stat(dst, &approved) || !WQSameObject(&target, &approved) ||
+        (S_ISREG(target.st_mode) && ![wq_version_for_stat(&target) isEqualToDictionary:wq_version_for_stat(&approved)]))) {
+        [report recordFailure:dst error:WQLocalized(@"The destination changed while waiting for confirmation")]; return NO;
+    }
+    if (policy == WQTransferReplaceFolder) {
+        // Explicit destructive mode only. Complete a private copy first. The
+        // existing deletion API backs up every old regular file before removal.
+        if (!S_ISDIR(root.st_mode) || wq_is_protected_folder(dst) || wq_holds_backup_storage(dst)) {
+            [report recordFailure:dst error:WQLocalized(@"This folder is protected")]; return NO;
+        }
+        NSString *stage = [dst.stringByDeletingLastPathComponent stringByAppendingPathComponent:
+            [@".wq-replace-" stringByAppendingString:NSUUID.UUID.UUIDString]];
+        progress(report.processed, report.copied, report.skipped, src);
+        if (!wq_transfer_item(src, stage, NO, identity, cancellation,
+                ^WQTransferChoice(NSString *__unused path, BOOL __unused directory) { return WQTransferMergeReplace; }, progress, report)) {
+            if (cancellation.isCancelled) report.cancelled = YES;
+            unsigned long long freed = 0;
+            if (wq_purge_contents(stage, &freed)) wq_delete(stage, NULL);
+            return NO;
+        }
+        progress(report.processed, report.copied, report.skipped, dst);
+        if (cancellation.isCancelled || !wq_delete_tree_expecting(dst, wq_identity_for_stat(&target),
+                ^BOOL { return cancellation.isCancelled; }, ^(NSUInteger __unused deleted) {
+                    progress(report.processed, report.copied, report.skipped, dst);
+                }, &error) ||
+            !wq_rename_expecting(stage, dst.lastPathComponent, wq_item_identity(stage), &error)) {
+            [report recordFailure:dst error:[NSString stringWithFormat:@"%@\n%@", error ?: WQLocalized(@"Cancelled"), stage]];
+            report.cancelled = cancellation.isCancelled;
+            return NO; // Keep the complete staged copy for recovery.
+        }
+        // Revalidate/write each current source before removing it. Never use a
+        // recursive source delete: an app may have added or changed files while
+        // the replacement was being prepared.
+        if (moving && !cancellation.isCancelled) return wq_transfer_item(src, dst, YES, identity, cancellation,
+            ^WQTransferChoice(NSString *__unused path, BOOL __unused directory) { return WQTransferMergeReplace; }, progress, report);
+        report.cancelled = cancellation.isCancelled;
+        return report.failed == failuresBefore && !report.cancelled;
+    }
+    NSMutableArray<WQTransferFrame *> *stack = [NSMutableArray new];
+    // A one-item work slot, then depth-first frames. Memory is bounded by the
+    // names at the current depth, never by total files or file sizes.
+    NSString *workSource = src, *workDestination = dst;
+    struct stat workStat = root;
+    for (;;) {
+        @autoreleasepool {
+            if (cancellation.isCancelled) { report.cancelled = YES; break; }
+            if (workSource) {
+                NSString *s = workSource, *d = workDestination;
+                workSource = nil;
+                progress(report.processed, report.copied, report.skipped, s);
+                struct stat ds;
+                BOOL present = wq_stat(d, &ds);
+                int destinationError = errno;
+                error = nil;
+                struct stat currentSource;
+                if (!wq_stat(s, &currentSource) || !WQSameObject(&workStat, &currentSource) ||
+                    (S_ISREG(workStat.st_mode) && ![wq_version_for_stat(&workStat) isEqualToDictionary:wq_version_for_stat(&currentSource)]))
+                    error = WQLocalized(@"The source changed while it was being copied");
+                else if ([s isEqual:src] && ((!exists && present) || (exists && (!present || !WQSameObject(&target, &ds) ||
+                    (S_ISREG(target.st_mode) && ![wq_version_for_stat(&target) isEqualToDictionary:wq_version_for_stat(&ds)])))))
+                    error = WQLocalized(@"The destination changed while waiting for confirmation");
+                else if (!present && destinationError != ENOENT) error = wq_errno(destinationError);
+                else if (present && ((workStat.st_mode & S_IFMT) != (ds.st_mode & S_IFMT) || WQSameObject(&workStat, &ds)))
+                    error = WQLocalized(@"File/folder type conflict or identical source and destination. Nothing was replaced.");
+                else if (S_ISDIR(workStat.st_mode)) {
+                    if (!present && !wq_create_dir(d, &error)) { /* report below */ }
+                    else {
+                        int parent = wq_open_directory_flags(s.stringByDeletingLastPathComponent, O_SEARCH);
+                        WQTreeDelete ctx = {0};
+                        WQTransferFrame *frame = [WQTransferFrame new];
+                        frame->source = parent >= 0 ? wq_tree_open(parent, s, &workStat, &ctx) : nil;
+                        if (parent >= 0) close(parent);
+                        frame->destination = d;
+                        frame->fd = wq_open_directory_flags(d, O_SEARCH);
+                        struct stat opened;
+                        BOOL sameDestination = frame->fd >= 0 && fstat(frame->fd, &opened) == 0 &&
+                            (!present || WQSameObject(&opened, &ds));
+                        if (frame->source && sameDestination) [stack addObject:frame];
+                        else error = ctx.error ?: wq_errno(errno ?: EAGAIN);
+                    }
+                } else if (!S_ISREG(workStat.st_mode)) error = WQLocalized(@"Symbolic links and special files are not transferred");
+                else {
+                    report.processed++;
+                    if (present && policy == WQTransferMergeSkip) report.skipped++;
+                    else {
+                        // Source access was granted at the root; existing regular
+                        // files retain WQ's owner/xattrs, backup and rollback rules.
+                        BOOL ok = present ? wq_write_from_file_if_unchanged(d, s, wq_version_for_stat(&ds), &error)
+                                          : wq_transfer_create(s, d, &error);
+                        if (ok) {
+                            report.copied++;
+                            WQ_TREE_HOOK(@"transferCommitted", s);
+                            if (moving && !cancellation.isCancelled)
+                                wq_transfer_remove_source(s, &workStat, NO, &error);
+                        }
+                    }
+                }
+                if (error) [report recordFailure:d error:error];
+            }
+            if (!stack.count) break;
+            WQTransferFrame *frame = stack.lastObject;
+            WQTreeFrame *from = frame->source;
+            if (!wq_directory_current(from->path, from->fd) || !wq_directory_current(frame->destination, frame->fd)) {
+                [report recordFailure:from->path error:WQLocalized(@"A transfer folder changed during the operation")]; break;
+            }
+            if (from->next == from->children.count) {
+                if (moving && !cancellation.isCancelled) {
+                    error = nil;
+                    if (!wq_transfer_remove_source(from->path, &from->st, YES, &error)) [report recordFailure:from->path error:error];
+                }
+                [stack removeLastObject];
+                continue;
+            }
+            NSString *name = from->children[from->next++];
+            workSource = [from->path stringByAppendingPathComponent:name];
+            workDestination = [frame->destination stringByAppendingPathComponent:name];
+            if (fstatat(from->fd, name.fileSystemRepresentation, &workStat, AT_SYMLINK_NOFOLLOW) != 0) {
+                [report recordFailure:workSource error:wq_errno(errno)]; workSource = nil;
+            }
+        }
+    }
+    progress(report.processed, report.copied, report.skipped, dst);
+    return report.failed == failuresBefore && !report.cancelled;
 }
 
 // Container-manager enumeration is a second, permission-independent way to

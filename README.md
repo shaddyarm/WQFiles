@@ -485,6 +485,10 @@ of **Log** shows the group it got, or "No App Group" when it got none.
 
 ## Build and signing
 
+This modified tree adds browser tabs and recursive folder transfers. See
+[MODIFICATIONS.md](MODIFICATIONS.md) for behavior, verification limits and the
+manual GitHub Actions build producing an IPA for GBox re-signing.
+
 `./build.sh` compiles an arm64 binary and ad-hoc signs it with an App Group
 entitlement (`group.cz.kolbi.wqfiles`). The technique needs an App Group, so
 re-sign with a tool that keeps one; the app uses whichever group it actually

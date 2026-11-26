@@ -1159,3 +1159,33 @@
 "This folder can't be moved or renamed: it holds an app's or the system's data." = "Эту папку нельзя переместить или переименовать: в ней данные приложения или системы.";
 "WQ Files was busy for too long, so the action was not run. Try again." = "WQ Files слишком долго было занято, поэтому действие не выполнено. Повторите попытку.";
 "WQ Files' own data can't be cleaned or backed up with this action." = "Собственные данные WQ Files нельзя очистить или сохранить в резервную копию этим действием.";
+
+/* Browser tabs and recursive transfers. */
+"Open in New Tab" = "Открыть в новой вкладке";
+"New Tab" = "Новая вкладка";
+"Forward" = "Вперёд";
+"Close Tab: %@" = "Закрыть вкладку: %@";
+"Merge & Replace" = "Объединить и заменить";
+"Merge & Skip" = "Объединить и пропустить";
+"Skip" = "Пропустить";
+"Replace Folder" = "Заменить папку";
+"Replace Folder?" = "Заменить папку?";
+"Apply to All: On" = "Применить ко всем: да";
+"Apply to All: Off" = "Применить ко всем: нет";
+"A folder with this name already exists. Merge keeps destination-only files." = "Папка с таким именем уже существует. Объединение сохранит файлы, имеющиеся только в папке назначения.";
+"A file with this name already exists. Replaced files are backed up first." = "Файл с таким именем уже существует. Перед заменой создаётся резервная копия.";
+"This removes the entire destination folder, including files absent from the source. Existing files are backed up first. A failed operation may require restoring them from Backups." = "Вся папка назначения будет удалена, включая файлы, отсутствующие в источнике. Сначала создаются резервные копии. При ошибке может потребоваться восстановление из раздела резервных копий.";
+"Cancelling…" = "Отмена…";
+"Finishing the current file safely…" = "Безопасное завершение текущего файла…";
+"Processed: %lu · Copied: %lu · Skipped: %lu\n%@" = "Обработано: %lu · Записано: %lu · Пропущено: %lu\n%@";
+"Processed: %lu · Copied: %lu · Skipped: %lu\nErrors: %lu" = "Обработано: %lu · Записано: %lu · Пропущено: %lu\nОшибок: %lu";
+"Folders moved atomically: %lu" = "Папок перемещено целиком: %lu";
+"Cancelled. Completed files were kept; unfinished source items remain." = "Отменено. Готовые файлы сохранены; незавершённые элементы остались в источнике.";
+"Cannot safely transfer these paths" = "Невозможно безопасно перенести эти пути";
+"The selected item changed or is not a regular file or folder" = "Выбранный объект изменился либо не является обычным файлом или папкой";
+"File/folder type conflict or identical source and destination. Nothing was replaced." = "Конфликт типов файла и папки либо совпадение источника и назначения. Ничего не заменено.";
+"This folder is protected" = "Эта папка защищена";
+"Symbolic links and special files are not transferred" = "Символические ссылки и специальные файлы не переносятся";
+"A transfer folder changed during the operation" = "Одна из папок изменилась во время операции";
+"The destination changed while waiting for confirmation" = "Объект назначения изменился во время ожидания подтверждения";
+"The selected item has no verified identity. Select it again." = "Не удалось подтвердить идентичность выбранного объекта. Выберите его заново.";

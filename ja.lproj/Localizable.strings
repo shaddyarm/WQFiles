@@ -1155,3 +1155,33 @@
 "This folder can't be moved or renamed: it holds an app's or the system's data." = "このフォルダは移動も名称変更もできません。アプリまたはシステムのデータが入っています。";
 "WQ Files was busy for too long, so the action was not run. Try again." = "WQ Files が長時間ビジー状態だったため、アクションは実行されませんでした。もう一度お試しください。";
 "WQ Files' own data can't be cleaned or backed up with this action." = "WQ Files 自身のデータは、このアクションではクリーンアップもバックアップもできません。";
+
+/* Browser tabs and recursive transfers. */
+"Open in New Tab" = "Open in New Tab";
+"New Tab" = "New Tab";
+"Forward" = "Forward";
+"Close Tab: %@" = "Close Tab: %@";
+"Merge & Replace" = "Merge & Replace";
+"Merge & Skip" = "Merge & Skip";
+"Skip" = "Skip";
+"Replace Folder" = "Replace Folder";
+"Replace Folder?" = "Replace Folder?";
+"Apply to All: On" = "Apply to All: On";
+"Apply to All: Off" = "Apply to All: Off";
+"A folder with this name already exists. Merge keeps destination-only files." = "A folder with this name already exists. Merge keeps destination-only files.";
+"A file with this name already exists. Replaced files are backed up first." = "A file with this name already exists. Replaced files are backed up first.";
+"This removes the entire destination folder, including files absent from the source. Existing files are backed up first. A failed operation may require restoring them from Backups." = "This removes the entire destination folder, including files absent from the source. Existing files are backed up first. A failed operation may require restoring them from Backups.";
+"Cancelling…" = "Cancelling…";
+"Finishing the current file safely…" = "Finishing the current file safely…";
+"Processed: %lu · Copied: %lu · Skipped: %lu\n%@" = "Processed: %lu · Copied: %lu · Skipped: %lu\n%@";
+"Processed: %lu · Copied: %lu · Skipped: %lu\nErrors: %lu" = "Processed: %lu · Copied: %lu · Skipped: %lu\nErrors: %lu";
+"Folders moved atomically: %lu" = "Folders moved atomically: %lu";
+"Cancelled. Completed files were kept; unfinished source items remain." = "Cancelled. Completed files were kept; unfinished source items remain.";
+"Cannot safely transfer these paths" = "Cannot safely transfer these paths";
+"The selected item changed or is not a regular file or folder" = "The selected item changed or is not a regular file or folder";
+"File/folder type conflict or identical source and destination. Nothing was replaced." = "File/folder type conflict or identical source and destination. Nothing was replaced.";
+"This folder is protected" = "This folder is protected";
+"Symbolic links and special files are not transferred" = "Symbolic links and special files are not transferred";
+"A transfer folder changed during the operation" = "A transfer folder changed during the operation";
+"The destination changed while waiting for confirmation" = "The destination changed while waiting for confirmation";
+"The selected item has no verified identity. Select it again." = "The selected item has no verified identity. Select it again.";

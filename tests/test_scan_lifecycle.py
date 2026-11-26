@@ -47,12 +47,14 @@ class ScanLifecycleTests(unittest.TestCase):
 - (void)exitBackupSelection;
 - (void)exitFileSelection;
 - (void)updateHeader;
+- (NSNumber *)wq_scrollOffset;
 @end
 @implementation Screen
 - (void)viewWillDisappear:(BOOL)animated { (void)animated; }
 - (void)exitBackupSelection {}
 - (void)exitFileSelection {}
 - (void)updateHeader {}
+- (NSNumber *)wq_scrollOffset { return @0; }
 @end
 '''
         controllers = [('WQApps.m', 'WQAppsViewController'),
@@ -67,6 +69,7 @@ class ScanLifecycleTests(unittest.TestCase):
     BOOL _selectingBackups, _selectingFiles;
     Token *_scanCancellation, *_cleanCancellation;
     NSString *_scanStatus;
+    NSNumber *_tabScrollOffset;
 }}
 @end
 @implementation {controller}
